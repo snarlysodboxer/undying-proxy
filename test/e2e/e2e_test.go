@@ -34,14 +34,18 @@ const (
 	connectionTesterImage     = "my-repo/connection-tester:latest"
 )
 
+// contextVerified guards teardown, so cleanup never runs against an unverified cluster.
+var contextVerified bool
+
 var _ = Describe("controller", Ordered, func() {
 	BeforeAll(func() {
 		By("ensuring the right cluster to test against")
 		err := utils.EnsureContext()
 		ExpectWithOffset(1, err).NotTo(HaveOccurred())
+		contextVerified = true
 
 		By("creating manager namespace")
-		cmd := exec.Command("kubectl", "create", "ns", undyingProxyNamespace)
+		cmd := utils.Kubectl("create", "ns", undyingProxyNamespace)
 		_, _ = utils.Run(cmd)
 
 		By("building the manager(Operator) image")
@@ -63,45 +67,50 @@ var _ = Describe("controller", Ordered, func() {
 		ExpectWithOffset(1, err).NotTo(HaveOccurred())
 
 		By("installing CRDs")
-		cmd = exec.Command("make", "install")
+		cmd = exec.Command("make", "install", utils.MakeKubectlArg())
 		_, err = utils.Run(cmd)
 		ExpectWithOffset(1, err).NotTo(HaveOccurred())
 	})
 
 	AfterAll(func() {
+		if !contextVerified {
+			return
+		}
+
 		By("removing UnDyingProxy objects")
-		cmd := exec.Command(
-			"kubectl",
+		cmd := utils.Kubectl(
 			"-n", undyingProxyNamespace,
 			"delete", "undyingproxies", "--all",
 		)
 		_, _ = utils.Run(cmd)
 		By("removing manager namespace")
-		cmd = exec.Command("kubectl", "delete", "ns", undyingProxyNamespace)
+		cmd = utils.Kubectl("delete", "ns", undyingProxyNamespace)
 		_, _ = utils.Run(cmd)
 	})
 
 	Context("Operator", func() {
 		AfterEach(func() {
+			if !contextVerified {
+				return
+			}
+
 			By("removing connection-tester namespace")
-			cmd := exec.Command(
-				"kubectl",
+			cmd := utils.Kubectl(
 				"delete", "ns", connectionTesterNamespace,
 				"--ignore-not-found",
 			)
 			_, _ = utils.Run(cmd)
 
 			By("removing connection-tester UnDyingProxy object")
-			cmd = exec.Command(
-				"kubectl", "delete",
+			cmd = utils.Kubectl(
+				"delete",
 				"-f", "test/e2e/connection-tester/unDyingProxy.connection-tester.yaml",
 				"--ignore-not-found",
 			)
 			_, _ = utils.Run(cmd)
 
 			By("removing connection-tester client pod")
-			cmd = exec.Command(
-				"kubectl",
+			cmd = utils.Kubectl(
 				"-n", "default",
 				"delete", "pod", "connection-tester",
 				"--ignore-not-found",
@@ -111,7 +120,7 @@ var _ = Describe("controller", Ordered, func() {
 
 		It("should run successfully", func() {
 			By("deploying the controller-manager")
-			cmd := exec.Command("make", "deploy", fmt.Sprintf("IMG=%s", projectImage))
+			cmd := exec.Command("make", "deploy", fmt.Sprintf("IMG=%s", projectImage), utils.MakeKubectlArg())
 			_, err := utils.Run(cmd)
 			ExpectWithOffset(1, err).NotTo(HaveOccurred())
 
@@ -123,7 +132,7 @@ var _ = Describe("controller", Ordered, func() {
 
 		It("should create, delete, and recreate, and still work", func() {
 			By("deploying the controller-manager")
-			cmd := exec.Command("make", "deploy", fmt.Sprintf("IMG=%s", projectImage))
+			cmd := exec.Command("make", "deploy", fmt.Sprintf("IMG=%s", projectImage), utils.MakeKubectlArg())
 			_, err := utils.Run(cmd)
 			ExpectWithOffset(1, err).NotTo(HaveOccurred())
 
@@ -135,7 +144,7 @@ var _ = Describe("controller", Ordered, func() {
 			By("deploying connection-tester server")
 			cmd = exec.Command(
 				"bash", "-c",
-				"kustomize build test/e2e/connection-tester/server-configs | kubectl apply -f -",
+				fmt.Sprintf("kustomize build test/e2e/connection-tester/server-configs | kubectl --context %s apply -f -", utils.KindContext()),
 			)
 			_, err = utils.Run(cmd)
 			ExpectWithOffset(1, err).NotTo(HaveOccurred())
@@ -146,8 +155,8 @@ var _ = Describe("controller", Ordered, func() {
 			}, time.Minute, time.Second).Should(Succeed())
 
 			By("creating UnDyingProxy to test through")
-			cmd = exec.Command(
-				"kubectl", "apply",
+			cmd = utils.Kubectl(
+				"apply",
 				"-f", "test/e2e/connection-tester/unDyingProxy.connection-tester.yaml",
 			)
 			_, err = utils.Run(cmd)
@@ -159,8 +168,8 @@ var _ = Describe("controller", Ordered, func() {
 			}, 5*time.Second, time.Second).Should(Succeed())
 
 			testUDPCmd := func() *exec.Cmd {
-				return exec.Command(
-					"kubectl", "run",
+				return utils.Kubectl(
+					"run",
 					"-n", "default",
 					"-i", "--rm", "connection-tester",
 					"--image="+connectionTesterImage,
@@ -173,8 +182,8 @@ var _ = Describe("controller", Ordered, func() {
 			}
 
 			testTCPCmd := func() *exec.Cmd {
-				return exec.Command(
-					"kubectl", "run",
+				return utils.Kubectl(
+					"run",
 					"-n", "default",
 					"-i", "--rm", "connection-tester",
 					"--image="+connectionTesterImage,
@@ -195,16 +204,16 @@ var _ = Describe("controller", Ordered, func() {
 			ExpectWithOffset(1, err).NotTo(HaveOccurred())
 
 			By("removing connection-tester UnDyingProxy")
-			cmd = exec.Command(
-				"kubectl", "delete",
+			cmd = utils.Kubectl(
+				"delete",
 				"-f", "test/e2e/connection-tester/unDyingProxy.connection-tester.yaml",
 			)
 			_, err = utils.Run(cmd)
 			ExpectWithOffset(1, err).NotTo(HaveOccurred())
 
 			By("creating UnDyingProxy the second time")
-			cmd = exec.Command(
-				"kubectl", "apply",
+			cmd = utils.Kubectl(
+				"apply",
 				"-f", "test/e2e/connection-tester/unDyingProxy.connection-tester.yaml",
 			)
 			_, err = utils.Run(cmd)
@@ -232,8 +241,7 @@ var _ = Describe("controller", Ordered, func() {
 // verifyPodReady checks if the pod is running, ready, and not being deleted.
 func verifyPodReady(namespace, app string) error {
 	// Get pod name
-	cmd := exec.Command(
-		"kubectl",
+	cmd := utils.Kubectl(
 		"-n", namespace,
 		"get", "pods",
 		"-l", "app="+app,
@@ -252,8 +260,7 @@ func verifyPodReady(namespace, app string) error {
 	ExpectWithOffset(2, podName).Should(ContainSubstring(app))
 
 	// Validate pod status using condition
-	cmd = exec.Command(
-		"kubectl",
+	cmd = utils.Kubectl(
 		"-n", namespace,
 		"get", "pods", podName,
 		"-o", "jsonpath={.status.conditions[?(@.type==\"Ready\")].status}",
@@ -268,8 +275,7 @@ func verifyPodReady(namespace, app string) error {
 }
 
 func unDyingProxyIsReady(namespace, name string) error {
-	cmd := exec.Command(
-		"kubectl",
+	cmd := utils.Kubectl(
 		"-n", namespace,
 		"get", "undyingproxies", name,
 		"-o", "jsonpath={.status.ready}",

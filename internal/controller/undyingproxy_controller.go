@@ -48,6 +48,8 @@ type UnDyingProxyReconciler struct {
 	UDPServiceToManage string
 	TCPServiceToManage string
 	UDPBufferBytes     int
+	// UDPSocketReceiveBufferBytes is the SO_RCVBUF to request on each UDP socket, 0 keeps the kernel default.
+	UDPSocketReceiveBufferBytes int
 }
 
 // +kubebuilder:rbac:groups=proxy.sfact.io,namespace=undying-proxy,resources=undyingproxies,verbs=get;list;watch;create;update;patch;delete

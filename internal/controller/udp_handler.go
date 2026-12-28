@@ -23,6 +23,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -41,17 +42,17 @@ var (
 // udpForwarder tracks the UDP listener connection and active client connections
 // for a specific UnDyingProxy resource.
 type udpForwarder struct {
-	name               string
-	closeChan          chan struct{}         // Signals the forwarder goroutines to shut down.
-	listenAddress      *net.UDPAddr          // The address the proxy listens on.
-	targetAddress      *net.UDPAddr          // The target address to forward packets to.
-	listenerConnection *net.UDPConn          // The main UDP connection listening for client packets.
-	clients            map[string]*udpClient // Map of active client connections (clientAddr -> udpClient).
-	clientsMux         *sync.Mutex           // Protects concurrent access to the clients map.
-	writeTimeout       time.Duration         // Timeout for writing packets (to target and back to client).
-	readTimeout        time.Duration         // Timeout for reading packets (from target).
-	udpBufferBytes     int                   // Size of the buffer used for reading/writing UDP packets.
-	log                logr.Logger
+	name                     string
+	closeChan                chan struct{} // Signals the forwarder goroutines to shut down.
+	listenAddress            *net.UDPAddr  // The address the proxy listens on.
+	targetAddress            *net.UDPAddr  // The target address to forward packets to.
+	listenerConnection       *net.UDPConn  // The main UDP connection listening for client packets.
+	clients                  sync.Map      // Active clients, keyed by client address string, with *udpClient values.
+	writeTimeout             time.Duration // Timeout for writing packets (to target and back to client).
+	readTimeout              time.Duration // Time without packets from a client after which it is removed.
+	udpBufferBytes           int           // Size of the buffer used for reading/writing UDP packets.
+	socketReceiveBufferBytes int           // SO_RCVBUF to request on each socket, 0 keeps the kernel default.
+	log                      logr.Logger
 }
 
 // udpClient tracks an individual client connection to the proxy and its corresponding
@@ -129,7 +130,7 @@ func (r *UnDyingProxyReconciler) handleUDP(
 	if ok {
 		log.V(2).Info("UDP Forwarder already running")
 	} else {
-		forwarder, err := setupUDPForwarder(unDyingProxy, r.UDPBufferBytes)
+		forwarder, err := setupUDPForwarder(unDyingProxy, r.UDPBufferBytes, r.UDPSocketReceiveBufferBytes)
 		if err != nil {
 			udpForwardersMux.Unlock()
 			mOperatorErrorsTotal.WithLabelValues("FailedSetupUDPForwarder").Inc()
@@ -163,6 +164,7 @@ func (r *UnDyingProxyReconciler) handleUDP(
 func setupUDPForwarder(
 	unDyingProxy *proxyv1alpha1.UnDyingProxy,
 	udpBufferBytes int,
+	socketReceiveBufferBytes int,
 ) (*udpForwarder, error) {
 	// TODO re-resolve DNS occasionally or on error
 
@@ -210,11 +212,14 @@ func setupUDPForwarder(
 		listenerConnection: listenerConnection,
 		writeTimeout:       time.Duration(writeTimeoutSeconds) * time.Second,
 		readTimeout:        time.Duration(readTimeoutSeconds) * time.Second,
-		clients:            make(map[string]*udpClient),
-		clientsMux:         &sync.Mutex{},
 		udpBufferBytes:     udpBufferBytes,
-		log:                log,
+
+		socketReceiveBufferBytes: socketReceiveBufferBytes,
+		log:                      log,
 	}
+
+	setUDPReceiveBuffer(log, listenerConnection, socketReceiveBufferBytes)
+	enableUDPDropCounting(log, listenerConnection)
 
 	go forwardUDPClientsToTarget(forwarder)
 	mUDPForwardersRunning.Inc()
@@ -242,6 +247,8 @@ func forwardUDPClientsToTarget(
 	defer shutdownUDPClientsToTargetForwarder(forwarder)
 
 	data := make([]byte, forwarder.udpBufferBytes)
+	controlData := make([]byte, udpDropCountControlBytes)
+	drops := newSocketDropTracker(forwarder.name, "fromClientsToTarget")
 
 	// this loops runs once for every packet forwarded from a client to the target
 	for {
@@ -250,18 +257,23 @@ func forwardUDPClientsToTarget(
 			return
 		default:
 			// block indefinitely until a packet is received
-			numBytesRead, clientAddr, readErr := forwarder.listenerConnection.ReadFromUDP(data)
+			numBytesRead, controlBytesRead, flags, clientAddr, readErr := forwarder.listenerConnection.ReadMsgUDP(data, controlData)
+			drops.observe(controlData[:controlBytesRead])
 
 			// track each client that connects to the listenAddress by clientAddrStr
 			clientAddrStr := clientAddr.String()
 
 			// 'Callers should always process the n > 0 bytes returned before considering the error err.'
 			if numBytesRead > 0 {
-				udpClient, found := forwarder.clients[clientAddrStr]
-				if !found {
+				observeUDPRead(log, forwarder, "fromClientsToTarget", numBytesRead, flags)
+
+				var client *udpClient
+				if existing, found := forwarder.clients.Load(clientAddrStr); found {
+					client = existing.(*udpClient)
+				} else {
 					log.V(2).Info("New client connected", "client", clientAddr.String())
 					var err error
-					udpClient, err = setupUDPClient(forwarder, clientAddr)
+					client, err = setupUDPClient(forwarder, clientAddr)
 					if err != nil {
 						log.V(1).Error(err, "Error connecting to target")
 						// continue sending more packets when the target can't be dialed
@@ -269,13 +281,20 @@ func forwardUDPClientsToTarget(
 					}
 				}
 
-				err := udpClient.targetConnection.SetWriteDeadline(time.Now().Add(forwarder.writeTimeout))
+				// extend the client's idle timeout, which ends forwardUDPTargetToClient when reached
+				err := client.targetConnection.SetReadDeadline(time.Now().Add(forwarder.readTimeout))
+				if err != nil {
+					mUDPForwardingErrorsTotal.WithLabelValues("SetReadDeadlineClientToTarget").Inc()
+					log.V(1).Error(err, "Error refreshing target read deadline")
+				}
+
+				err = client.targetConnection.SetWriteDeadline(time.Now().Add(forwarder.writeTimeout))
 				if err != nil {
 					mUDPForwardingErrorsTotal.WithLabelValues("SetWriteDeadlineClientToTarget").Inc()
 					log.Error(err, "Error setting write deadline client to target")
 				}
 
-				numBytesWritten, err := udpClient.targetConnection.Write(data[:numBytesRead])
+				numBytesWritten, err := client.targetConnection.Write(data[:numBytesRead])
 				if err != nil {
 					mUDPForwardingErrorsTotal.WithLabelValues("WriteToTarget").Inc()
 					log.V(1).Error(err, "Error writing to target")
@@ -307,15 +326,16 @@ func shutdownUDPClientsToTargetForwarder(
 
 	udpForwardersMux.Lock()
 
-	forwarder.clientsMux.Lock()
-	for _, udpClient := range forwarder.clients {
+	forwarder.clients.Range(func(_, value any) bool {
+		udpClient := value.(*udpClient)
 		err := udpClient.targetConnection.Close()
 		if err != nil && !errors.Is(err, net.ErrClosed) {
 			log.Error(err, "Failed to close UDP client's targetConnection")
 		}
 		log.V(2).Info("Closed UDP client's targetConnection: " + udpClient.clientAddress.String())
-	}
-	forwarder.clientsMux.Unlock()
+
+		return true
+	})
 
 	delete(udpForwarders, forwarder.name)
 	udpForwardersMux.Unlock()
@@ -337,21 +357,21 @@ func setupUDPClient(
 		"client", clientAddr.String(),
 	)
 
-	forwarder.clientsMux.Lock()
-	defer forwarder.clientsMux.Unlock()
-
 	targetConnection, err := net.DialUDP("udp", nil, forwarder.targetAddress)
 	if err != nil {
 		mUDPForwardingErrorsTotal.WithLabelValues("DialUDPTarget").Inc()
 		return nil, err
 	}
 
+	setUDPReceiveBuffer(log.V(1), targetConnection, forwarder.socketReceiveBufferBytes)
+	enableUDPDropCounting(log, targetConnection)
+
 	udpClient := &udpClient{
 		clientAddress:    clientAddr,
 		targetConnection: targetConnection,
 		log:              log.WithName("udpClient"),
 	}
-	forwarder.clients[clientAddr.String()] = udpClient
+	forwarder.clients.Store(clientAddr.String(), udpClient)
 	mUDPClientsConnected.WithLabelValues(forwarder.name).Inc()
 
 	go forwardUDPTargetToClient(forwarder, udpClient)
@@ -375,22 +395,19 @@ func forwardUDPTargetToClient(
 	defer shutdownUDPTargetToClientForwarder(forwarder, udpClient)
 
 	data := make([]byte, forwarder.udpBufferBytes)
+	controlData := make([]byte, udpDropCountControlBytes)
+	drops := newSocketDropTracker(forwarder.name, "fromTargetToClient")
 
-	// this loop runs once for every packet sent from the target to the client
+	// the read deadline is refreshed by forwardUDPClientsToTarget on each packet from the client
 	for {
-		// set read deadline so this goroutine will eventually shutdown
-		err := udpClient.targetConnection.SetReadDeadline(time.Now().Add(forwarder.readTimeout))
-		if err != nil {
-			mUDPForwardingErrorsTotal.WithLabelValues("SetReadDeadlineTargetToClient").Inc()
-			log.Error(err, "Error setting read deadline")
-			return
-		}
-
 		// block until packet received, deadline reached, or connection closed
-		numBytesRead, _, readErr := udpClient.targetConnection.ReadFromUDP(data)
+		numBytesRead, controlBytesRead, flags, _, readErr := udpClient.targetConnection.ReadMsgUDP(data, controlData)
+		drops.observe(controlData[:controlBytesRead])
 		// 'Callers should always process the n > 0 bytes returned before considering the error err.'
 		if numBytesRead > 0 {
-			err = forwarder.listenerConnection.SetWriteDeadline(time.Now().Add(forwarder.writeTimeout))
+			observeUDPRead(log, forwarder, "fromTargetToClient", numBytesRead, flags)
+
+			err := forwarder.listenerConnection.SetWriteDeadline(time.Now().Add(forwarder.writeTimeout))
 			if err != nil {
 				mUDPForwardingErrorsTotal.WithLabelValues("SetWriteDeadlineTargetToClient").Inc()
 				log.Error(err, "Error setting write deadline")
@@ -406,7 +423,7 @@ func forwardUDPTargetToClient(
 		}
 
 		if readErr != nil {
-			if !errors.Is(err, net.ErrClosed) && !errors.Is(readErr, os.ErrDeadlineExceeded) {
+			if !errors.Is(readErr, net.ErrClosed) && !errors.Is(readErr, os.ErrDeadlineExceeded) {
 				mUDPForwardingErrorsTotal.WithLabelValues("ReadFromTarget").Inc()
 				log.Error(readErr, "Error reading from target")
 			}
@@ -427,17 +444,88 @@ func shutdownUDPTargetToClientForwarder(
 	log := udpClient.log
 	log.V(1).Info("Shutting down UDP target-to-client forwarder", "clientAddr", udpClient.clientAddress.String())
 
-	forwarder.clientsMux.Lock()
-
 	err := udpClient.targetConnection.Close()
 	if err != nil && !errors.Is(err, net.ErrClosed) {
 		log.Error(err, "Error closing UDP targetConnection")
 	}
 
-	delete(forwarder.clients, udpClient.clientAddress.String())
-	forwarder.clientsMux.Unlock()
+	forwarder.clients.Delete(udpClient.clientAddress.String())
 
 	log.V(1).Info("Cleaned up UDP client: " + udpClient.clientAddress.String())
 
 	mUDPClientsConnected.WithLabelValues(forwarder.name).Dec()
+}
+
+// observeUDPRead records the size of a received datagram, and counts it if the
+// kernel truncated it to fit the read buffer (MSG_TRUNC).
+func observeUDPRead(
+	log logr.Logger,
+	forwarder *udpForwarder,
+	direction string,
+	numBytesRead int,
+	flags int,
+) {
+	mUDPPacketSizeBytes.WithLabelValues(forwarder.name, direction).Observe(float64(numBytesRead))
+
+	if flags&syscall.MSG_TRUNC != 0 {
+		mUDPTruncatedPacketsTotal.WithLabelValues(forwarder.name, direction).Inc()
+		log.V(1).Info("UDP datagram truncated, increase --udp-buffer-bytes",
+			"direction", direction,
+			"bufferBytes", forwarder.udpBufferBytes,
+		)
+	}
+}
+
+// setUDPReceiveBuffer requests a receive buffer of wantBytes on conn, and logs
+// the size the kernel granted, since Linux caps it at net.core.rmem_max.
+func setUDPReceiveBuffer(log logr.Logger, conn *net.UDPConn, wantBytes int) {
+	if wantBytes <= 0 {
+		return
+	}
+
+	err := conn.SetReadBuffer(wantBytes)
+	if err != nil {
+		mUDPForwardingErrorsTotal.WithLabelValues("SetReadBuffer").Inc()
+		log.Error(err, "Failed to set UDP socket receive buffer", "wantBytes", wantBytes)
+
+		return
+	}
+
+	gotBytes, err := udpReceiveBufferBytes(conn)
+	if err != nil {
+		log.Error(err, "Failed to read back UDP socket receive buffer")
+
+		return
+	}
+
+	// Linux reports double the requested value to account for bookkeeping overhead.
+	if gotBytes/2 < wantBytes {
+		log.Info("UDP socket receive buffer capped by the kernel, raise net.core.rmem_max",
+			"wantBytes", wantBytes,
+			"gotBytes", gotBytes/2,
+		)
+
+		return
+	}
+
+	log.Info("Set UDP socket receive buffer", "bytes", wantBytes)
+}
+
+// udpReceiveBufferBytes returns the kernel's SO_RCVBUF value for conn.
+func udpReceiveBufferBytes(conn *net.UDPConn) (int, error) {
+	rawConn, err := conn.SyscallConn()
+	if err != nil {
+		return 0, err
+	}
+
+	var size int
+	var sockErr error
+	err = rawConn.Control(func(fd uintptr) {
+		size, sockErr = syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF)
+	})
+	if err != nil {
+		return 0, err
+	}
+
+	return size, sockErr
 }

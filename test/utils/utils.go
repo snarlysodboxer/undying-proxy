@@ -41,7 +41,7 @@ func warnError(err error) {
 // InstallPrometheusOperator installs the prometheus Operator to be used to export the enabled metrics.
 func InstallPrometheusOperator() error {
 	url := fmt.Sprintf(prometheusOperatorURL, prometheusOperatorVersion)
-	cmd := exec.Command("kubectl", "create", "-f", url)
+	cmd := Kubectl("create", "-f", url)
 	_, err := Run(cmd)
 	return err
 }
@@ -69,7 +69,7 @@ func Run(cmd *exec.Cmd) ([]byte, error) {
 // UninstallPrometheusOperator uninstalls the prometheus
 func UninstallPrometheusOperator() {
 	url := fmt.Sprintf(prometheusOperatorURL, prometheusOperatorVersion)
-	cmd := exec.Command("kubectl", "delete", "-f", url)
+	cmd := Kubectl("delete", "-f", url)
 	if _, err := Run(cmd); err != nil {
 		warnError(err)
 	}
@@ -78,7 +78,7 @@ func UninstallPrometheusOperator() {
 // UninstallCertManager uninstalls the cert manager
 func UninstallCertManager() {
 	url := fmt.Sprintf(certmanagerURLTmpl, certmanagerVersion)
-	cmd := exec.Command("kubectl", "delete", "-f", url)
+	cmd := Kubectl("delete", "-f", url)
 	if _, err := Run(cmd); err != nil {
 		warnError(err)
 	}
@@ -87,13 +87,13 @@ func UninstallCertManager() {
 // InstallCertManager installs the cert manager bundle.
 func InstallCertManager() error {
 	url := fmt.Sprintf(certmanagerURLTmpl, certmanagerVersion)
-	cmd := exec.Command("kubectl", "apply", "-f", url)
+	cmd := Kubectl("apply", "-f", url)
 	if _, err := Run(cmd); err != nil {
 		return err
 	}
 	// Wait for cert-manager-webhook to be ready, which can take time if cert-manager
 	// was re-installed after uninstalling on a cluster.
-	cmd = exec.Command("kubectl", "wait", "deployment.apps/cert-manager-webhook",
+	cmd = Kubectl("wait", "deployment.apps/cert-manager-webhook",
 		"--for", "condition=Available",
 		"--namespace", "cert-manager",
 		"--timeout", "5m",
@@ -103,21 +103,43 @@ func InstallCertManager() error {
 	return err
 }
 
-// EnsureContext ensures use of the correct context
-func EnsureContext() error {
-	k8sContext := "kind"
+// KindContext returns the kubeconfig context to test against, from KIND_CONTEXT or "kind".
+func KindContext() string {
 	if value, ok := os.LookupEnv("KIND_CONTEXT"); ok {
-		k8sContext = value
+		return value
 	}
 
-	cmd := exec.Command("kubectl", "config", "current-context")
+	return "kind"
+}
+
+// Kubectl returns a kubectl command pinned to KindContext, so tests never act on
+// the current context.
+func Kubectl(args ...string) *exec.Cmd {
+	return exec.Command("kubectl", append([]string{"--context", KindContext()}, args...)...)
+}
+
+// MakeKubectlArg returns a make variable assignment that pins the Makefile's
+// kubectl to KindContext.
+func MakeKubectlArg() string {
+	return fmt.Sprintf("KUBECTL=kubectl --context %s", KindContext())
+}
+
+// EnsureContext ensures the test context exists and points at a kind cluster.
+func EnsureContext() error {
+	k8sContext := KindContext()
+
+	cmd := exec.Command("kubectl", "config", "view", "-o",
+		fmt.Sprintf(`jsonpath={.contexts[?(@.name=="%s")].context.cluster}`, k8sContext))
 	output, err := Run(cmd)
 	if err != nil {
 		return err
 	}
-	currentContext := strings.TrimSuffix(string(output), "\n")
-	if currentContext != k8sContext {
-		return fmt.Errorf("current context is not %s. Create and/or activate this cluster and context first. E.G. `kind create cluster --name undying-proxy-test`", k8sContext)
+	cluster := strings.TrimSpace(string(output))
+	if cluster == "" {
+		return fmt.Errorf("context %s not found. Create the cluster first, e.g. `kind create cluster`", k8sContext)
+	}
+	if !strings.HasPrefix(cluster, "kind-") {
+		return fmt.Errorf("context %s points at cluster %s, which is not a kind cluster", k8sContext, cluster)
 	}
 
 	return nil

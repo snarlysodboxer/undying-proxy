@@ -64,6 +64,7 @@ func main() {
 	var tcpSvcToManage string
 	var udpSvcToManage string
 	var udpBufferBytes int
+	var udpSocketReceiveBufferBytes int
 	flag.StringVar(&operatorNamespace, "operator-namespace", "", "The Kubernetes Namespace in which to watch for UnDyingProxy objects.")
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -76,7 +77,9 @@ func main() {
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
 	flag.StringVar(&tcpSvcToManage, "tcp-service-to-manage", "undying-proxy-tcp", "A Kubernetes Service Object to manage for TCP, adding/removing listenPorts, in order to expose this app to traffic for the UnDyingProxies. Service must preexist. Set to blank to disable this feature and manage the Service yourself.")
 	flag.StringVar(&udpSvcToManage, "udp-service-to-manage", "undying-proxy-udp", "A Kubernetes Service Object to manage for UDP, adding/removing listenPorts, in order to expose this app to traffic for the UnDyingProxies. Service must preexist. Set to blank to disable this feature and manage the Service yourself.")
-	flag.IntVar(&udpBufferBytes, "udp-buffer-bytes", 1024, "The size of the buffer for UDP packets.")
+	flag.IntVar(&udpBufferBytes, "udp-buffer-bytes", 65535, "The size of the buffer for UDP packets. Larger datagrams are truncated. 65535 is the UDP maximum.")
+	flag.IntVar(&udpSocketReceiveBufferBytes, "udp-socket-receive-buffer-bytes", 0, "The receive buffer (SO_RCVBUF) to request for each UDP socket. "+
+		"The kernel caps it at net.core.rmem_max. 0 keeps the kernel default.")
 	opts := zap.Options{
 		Development: true,
 	}
@@ -152,11 +155,12 @@ func main() {
 	}
 
 	if err = (&controller.UnDyingProxyReconciler{
-		Client:             mgr.GetClient(),
-		Scheme:             mgr.GetScheme(),
-		UDPServiceToManage: udpSvcToManage,
-		TCPServiceToManage: tcpSvcToManage,
-		UDPBufferBytes:     udpBufferBytes,
+		Client:                      mgr.GetClient(),
+		Scheme:                      mgr.GetScheme(),
+		UDPServiceToManage:          udpSvcToManage,
+		TCPServiceToManage:          tcpSvcToManage,
+		UDPBufferBytes:              udpBufferBytes,
+		UDPSocketReceiveBufferBytes: udpSocketReceiveBufferBytes,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "UnDyingProxy")
 		os.Exit(1)
