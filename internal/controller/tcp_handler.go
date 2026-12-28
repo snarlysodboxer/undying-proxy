@@ -23,6 +23,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"syscall"
 
 	"github.com/go-logr/logr"
 	proxyv1alpha1 "github.com/snarlysodboxer/undying-proxy/api/v1alpha1"
@@ -227,10 +228,40 @@ func shutdownAcceptTCPConnections(
 	mTCPForwardersRunning.Dec()
 }
 
+// halfCloseWriter is implemented by connections that support TCP half-close, such as *net.TCPConn.
+type halfCloseWriter interface {
+	CloseWrite() error
+}
+
+// closeWrite half-closes conn if it supports it, so the peer reads EOF while the
+// other direction stays open. Errors from a peer that already closed are ignored.
+func closeWrite(log logr.Logger, conn net.Conn) {
+	writeCloser, ok := conn.(halfCloseWriter)
+	if !ok {
+		return
+	}
+
+	err := writeCloser.CloseWrite()
+	if err == nil || peerAlreadyClosed(err) {
+		return
+	}
+
+	log.V(2).Error(err, "Failed to half-close connection")
+}
+
+// peerAlreadyClosed reports whether err means the peer had already closed the connection.
+func peerAlreadyClosed(err error) bool {
+	return errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.ENOTCONN) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNRESET)
+}
+
 // forwardTCPConnection runs in a dedicated goroutine for each client TCP connection.
 // It establishes a connection to the target server and then uses io.Copy in separate
 // goroutines to proxy data bidirectionally between the client and the target.
-// It handles connection closures and errors during data copying, updating relevant metrics.
+// When one direction reaches EOF, it is propagated as a half-close so the other
+// direction keeps flowing. Both connections are closed once both directions finish.
 func forwardTCPConnection(
 	forwarder *tcpForwarder,
 	connToListener net.Conn,
@@ -247,36 +278,42 @@ func forwardTCPConnection(
 	}
 	defer func() {
 		log.V(1).Info("Closing target connection")
-		err = connToTarget.Close()
+		err := connToTarget.Close()
 		if err != nil && !errors.Is(err, net.ErrClosed) {
 			log.Error(err, "Failed to close target connection")
 		}
 	}()
+	defer func() {
+		log.V(2).Info("Closing client listener connection")
+		err := connToListener.Close()
+		if err != nil && !errors.Is(err, net.ErrClosed) {
+			log.Error(err, "Failed to close listener connection")
+		}
+	}()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
 
 	// fromClientToTarget
 	go func() {
-		defer func() {
-			log.V(2).Info("Closing client listener connection")
-			err = connToListener.Close()
-			if err != nil && !errors.Is(err, net.ErrClosed) {
-				log.Error(err, "Failed to close listener connection")
-			}
-		}()
+		defer wg.Done()
 		numBytesCopied, err := io.Copy(connToTarget, connToListener)
-		if err != nil {
-			if !errors.Is(err, net.ErrClosed) {
-				mTCPForwardingErrorsTotal.WithLabelValues("CopyClientToTarget").Inc()
-				log.V(1).Error(err, "Failed to copy data from client to target")
-			}
+		if err != nil && !peerAlreadyClosed(err) {
+			mTCPForwardingErrorsTotal.WithLabelValues("CopyClientToTarget").Inc()
+			log.V(1).Error(err, "Failed to copy data from client to target")
 		}
+		closeWrite(log, connToTarget)
 		mTCPFromClientsToTargetBytesTotal.WithLabelValues(forwarder.name).Add(float64(numBytesCopied))
 	}()
 
 	// fromTargetToClient
 	numBytesCopied, err := io.Copy(connToListener, connToTarget)
-	if err != nil {
+	if err != nil && !peerAlreadyClosed(err) {
 		mTCPForwardingErrorsTotal.WithLabelValues("CopyTargetToClient").Inc()
 		log.V(2).Error(err, "Failed to copy data from target to client")
 	}
+	closeWrite(log, connToListener)
 	mTCPFromTargetToClientsBytesTotal.WithLabelValues(forwarder.name).Add(float64(numBytesCopied))
+
+	wg.Wait()
 }

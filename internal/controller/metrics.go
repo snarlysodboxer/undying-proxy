@@ -93,6 +93,31 @@ var (
 		[]string{"type"},
 	)
 
+	mUDPPacketSizeBytes = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Name:    "undying_proxy_udp_packet_size_bytes",
+			Help:    "Size of UDP datagrams received, by forwarder and direction",
+			Buckets: []float64{128, 256, 512, 768, 1024, 1200, 1400, 1500, 2048, 4096, 8192, 16384, 65535},
+		},
+		[]string{"forwarder", "direction"},
+	)
+
+	mUDPTruncatedPacketsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "undying_proxy_udp_truncated_packets_total",
+			Help: "Number of UDP datagrams truncated because they exceeded --udp-buffer-bytes, by forwarder and direction",
+		},
+		[]string{"forwarder", "direction"},
+	)
+
+	mUDPSocketDropsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "undying_proxy_udp_socket_drops_total",
+			Help: "Number of UDP datagrams dropped by the kernel because a socket receive buffer was full, by forwarder and direction",
+		},
+		[]string{"forwarder", "direction"},
+	)
+
 	// errors
 	mOperatorErrorsTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
@@ -113,6 +138,10 @@ func init() {
 		mUDPClientsConnected,
 		mUDPFromClientsToTargetBytesTotal,
 		mUDPFromTargetToClientsBytesTotal,
+		mUDPPacketSizeBytes,
+		mUDPTruncatedPacketsTotal,
+		mUDPSocketDropsTotal,
+		&kernelUDPCollector{path: procNetSNMPPath},
 		mTCPForwardingErrorsTotal,
 		mUDPForwardingErrorsTotal,
 		mOperatorErrorsTotal,
